@@ -48,6 +48,8 @@ impl Ewma {
         self.variance =
             (1.0 - self.alpha) * self.variance + self.alpha * bounded_delta * bounded_delta;
 
+        // Unclipped on purpose: from `mad == variance == 0` the clip window is `EPSILON`,
+        // so this is what lets the scale bootstrap.
         let abs_dev = (sample - prev_mean).abs();
         self.mad = (1.0 - self.alpha) * self.mad + self.alpha * abs_dev;
     }
@@ -63,12 +65,15 @@ impl Ewma {
         libm::sqrt(self.variance).max(Self::EPSILON)
     }
 
-    /// Robust standard deviation: `max(1.4826 * MAD, 0.25 * σ, EPSILON)`.
+    /// Robust standard deviation: `max(c(α) * MAD, 0.25 * σ, EPSILON)`.
     ///
     /// The MAD-based estimate is more resistant to outliers than pure variance.
+    /// `mad` is a mean absolute deviation from the lagging `prev_mean`, whose own EWMA
+    /// noise (`Var = α/(2−α)·σ²`) inflates it: for Gaussian input
+    /// `E[mad] = √(2/π) · √(2/(2−α)) · σ`, and `c(α) = √(π(2−α)) / 2` inverts that.
     /// Used internally to scale the Huber clipping window.
     pub fn robust_stddev(&self) -> f64 {
-        let mad_sigma = 1.4826 * self.mad;
+        let mad_sigma = libm::sqrt(core::f64::consts::PI * (2.0 - self.alpha)) / 2.0 * self.mad;
         let var_sigma = libm::sqrt(self.variance);
         mad_sigma.max(var_sigma * 0.25).max(Self::EPSILON)
     }
@@ -166,5 +171,46 @@ mod tests {
             e_spread.variance > e_const.variance,
             "spread input should produce higher variance than constant input"
         );
+    }
+
+    /// Deterministic standard-normal samples (xorshift64 + Box–Muller); the crate is
+    /// `no_std` with no RNG dependency.
+    fn gaussian_samples(seed: u64) -> impl Iterator<Item = f64> {
+        let mut state = seed;
+        let mut next_unit = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            ((state >> 11) as f64 + 0.5) / (1u64 << 53) as f64
+        };
+        core::iter::from_fn(move || {
+            let (u1, u2) = (next_unit(), next_unit());
+            Some(libm::sqrt(-2.0 * libm::log(u1)) * libm::cos(2.0 * core::f64::consts::PI * u2))
+        })
+    }
+
+    #[test]
+    fn ewma_robust_stddev_unbiased_for_gaussian_input() {
+        const MU: f64 = 1000.0;
+        const SIGMA: f64 = 50.0;
+        for alpha in [0.1, 0.2, 0.4] {
+            let mut e = Ewma::new(alpha);
+            let (mut sum, mut n) = (0.0, 0u32);
+            for (i, z) in gaussian_samples(0x9E37_79B9_7F4A_7C15)
+                .take(100_000)
+                .enumerate()
+            {
+                e.update(MU + SIGMA * z);
+                if i >= 1_000 {
+                    sum += e.robust_stddev();
+                    n += 1;
+                }
+            }
+            let ratio = sum / n as f64 / SIGMA;
+            assert!(
+                (ratio - 1.0).abs() < 0.05,
+                "alpha={alpha}: robust_stddev/σ = {ratio}"
+            );
+        }
     }
 }
